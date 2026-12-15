@@ -1,0 +1,297 @@
+#    Licensed under the Apache License, Version 2.0 (the "License");
+#    you may not use this file except in compliance with the License.
+#    You may obtain a copy of the License at
+#
+#        http://www.apache.org/licenses/LICENSE-2.0
+#
+#    Unless required by applicable law or agreed to in writing, software
+#    distributed under the License is distributed on an "AS IS" BASIS,
+#    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+#    See the License for the specific language governing permissions and
+#    limitations under the License.
+
+# Tomcat 9.0.84 ships no GitHub Actions CI. This workflow builds the release
+# tomcat-embed-core jar the way build.properties.release records it (Eclipse
+# Adoptium 17.0.9+9, `ant embed-jars`) and runs the project's own Ant JUnit
+# suite (`ant test-nio ... test-status`) on the same JDK, split into four legs.
+name: Seal Build & Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Space-separated test class names to run instead of the full suite (Full_Tests only)'
+        required: false
+        default: ''
+
+env:
+  LC_ALL: en_US.UTF-8
+
+jobs:
+  Release_Jar:
+    name: Release jar (tomcat-embed-core)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - name: Git Checkout
+      uses: actions/checkout@v4
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        # JDK recorded in build.properties.release for the 9.0.84 release build
+        java-version: '17.0.9+9'
+        distribution: temurin
+        # No pom.xml in this Ant project; key the (small) Maven cache on the dependency versions file.
+        cache: maven
+        cache-dependency-path: build.properties.default
+    - name: Cache Tomcat build dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Build embed jars
+      run: |
+        set -euo pipefail
+        ant -version
+        java -version
+        ant -noinput embed-jars
+        mkdir -p seal-dist
+        cp output/embed/tomcat-embed-core.jar seal-dist/tomcat-embed-core-9.0.84.jar
+        unzip -l seal-dist/tomcat-embed-core-9.0.84.jar | tail -1
+    - name: Upload jar
+      uses: actions/upload-artifact@v4
+      with:
+        name: tomcat-embed-core-jar
+        path: seal-dist/tomcat-embed-core-9.0.84.jar
+        if-no-files-found: error
+
+  Full_Tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: catalina
+            pattern: 'org/apache/catalina/**/Test*.java'
+          - leg: coyote
+            pattern: 'org/apache/coyote/**/Test*.java'
+          - leg: tomcat
+            pattern: 'org/apache/tomcat/**/Test*.java'
+          - leg: javax-el-jasper-juli-naming-util
+            pattern: 'javax/**/Test*.java,org/apache/el/**/Test*.java,org/apache/jasper/**/Test*.java,org/apache/juli/**/Test*.java,org/apache/naming/**/Test*.java,util/**/Test*.java'
+    name: Full tests NIO (${{ matrix.leg }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+    - name: Git Checkout
+      uses: actions/checkout@v4
+    - name: Set up Java
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17.0.9+9'
+        distribution: temurin
+        cache: maven
+        cache-dependency-path: build.properties.default
+    - name: Cache Tomcat build dependencies
+      uses: actions/cache@v4
+      with:
+        path: ~/tomcat-build-libs
+        key: tomcat-build-libs-${{ runner.os }}-${{ hashFiles('build.properties.default') }}
+    - name: Cache OpenSSL and Tomcat Native builds
+      id: native-cache
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/openssl
+          ~/tcnative
+        key: openssl-3.0.11-tcnative-1.2.39-${{ runner.os }}-${{ runner.arch }}-jdk17.0.9
+    - name: Build OpenSSL 3.0.11 and Tomcat Native 1.2.39 (OpenSSL test variants)
+      run: |
+        # build.properties.default pins tomcat-native 1.2.39 built with OpenSSL 3.0.11
+        # (tomcat-native-openssl.version). The runner's OpenSSL 3.5 lists ciphers that the
+        # 9.0.84 TesterOpenSSL expectations predate, so the openssl/ciphers tests are run
+        # against the OpenSSL release this Tomcat version was tested with.
+        set -euo pipefail
+        sudo apt-get update -q
+        sudo apt-get install -y -q libapr1-dev
+        if [ "${{ steps.native-cache.outputs.cache-hit }}" != "true" ]; then
+          cd "$RUNNER_TEMP"
+          OSSL=3.0.11
+          curl -fsSL --retry 5 -o openssl-$OSSL.tar.gz https://github.com/openssl/openssl/releases/download/openssl-$OSSL/openssl-$OSSL.tar.gz
+          echo "b3425d3bb4a2218d0697eb41f7fc0cdede016ed19ca49d168b78e8d947887f55  openssl-$OSSL.tar.gz" | sha256sum -c -
+          tar xzf openssl-$OSSL.tar.gz
+          (cd openssl-$OSSL && ./config shared no-tests --prefix="$HOME/openssl" --openssldir="$HOME/openssl/ssl" --libdir=lib -std=gnu11 > /dev/null && make -s -j"$(nproc)" > /dev/null && make -s install_sw install_ssldirs > /dev/null)
+          TCN=1.2.39
+          curl -fsSL --retry 5 -o tcnative.tar.gz https://archive.apache.org/dist/tomcat/tomcat-connectors/native/$TCN/source/tomcat-native-$TCN-src.tar.gz
+          # SHA-512 from build.properties.default (tomcat-native.src.checksum.value)
+          echo "b90c72255406f48552025a2e78dbd8c30a3492be2c283875c86a0b4a0f1f71b0420d4f91fb5ba181ef29d528824b2d5dfc63f51ee68e8d04fe6e67bd89e397f7  tcnative.tar.gz" | sha512sum -c -
+          tar xzf tcnative.tar.gz
+          (cd tomcat-native-$TCN-src/native && ./configure --with-apr=/usr/bin/apr-1-config --with-java-home="$JAVA_HOME" --with-ssl="$HOME/openssl" --prefix="$HOME/tcnative" > /dev/null && make -s -j"$(nproc)" > /dev/null && make -s install > /dev/null)
+        fi
+        echo "LD_LIBRARY_PATH=$HOME/openssl/lib:$HOME/tcnative/lib" >> "$GITHUB_ENV"
+        echo "$HOME/openssl/bin" >> "$GITHUB_PATH"
+        LD_LIBRARY_PATH="$HOME/openssl/lib" "$HOME/openssl/bin/openssl" version
+        ls -l "$HOME/tcnative/lib"
+    - name: Regenerate the expired test PKI
+      run: |
+        # The committed localhost (expired 2025-02-16) and user1 (expired 2023-08-16)
+        # certificates/keystores in test/org/apache/tomcat/util/net make every TLS test
+        # fail today; the CA private key is not in the repo, so the whole test PKI is
+        # regenerated with the same DNs/SANs, aliases (ca/tomcat/user1), store password
+        # changeit and copy1 key password tomcatpass. Test-only files: nothing here enters
+        # tomcat-embed-core.jar.
+        set -euo pipefail
+        # The runner's own openssl CLI, independent of the OpenSSL 3.0.11 build used by the tests.
+        # LD_LIBRARY_PATH (set above for tcnative) points at the 3.0.11 libcrypto.so.3, which
+        # shares the runner's soname, so drop it for the system binary.
+        openssl() { env -u LD_LIBRARY_PATH /usr/bin/openssl "$@"; }
+        cd test/org/apache/tomcat/util/net
+        DN='/C=US/ST=MA/L=Wakefield/O=The Apache Software Foundation/OU=Apache Tomcat PMC'
+        SP=changeit; KP=tomcatpass; DAYS=7300; SAN='subjectAltName=DNS:localhost,IP:127.0.0.1'
+        tmp=$(mktemp -d)
+        openssl req -x509 -newkey rsa:4096 -sha256 -days $DAYS -nodes \
+            -keyout "$tmp/ca-key.pem" -out ca-cert.pem -subj "$DN/CN=Apache Tomcat Test CA"
+        rm -f ca.jks
+        keytool -importcert -noprompt -storetype JKS -alias ca -file ca-cert.pem -keystore ca.jks -storepass $SP
+        leaf() { local name=$1 alg=$2 cn=$3 ext=${4:-}
+            # Same key encodings as the committed files: SEC1 EC key with EC PARAMETERS, PKCS#8 RSA key.
+            if [ "$alg" = ec ]; then openssl ecparam -name prime256v1 -genkey -out ${name}-key.pem
+            else openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out ${name}-key.pem; fi
+            local extf="$tmp/$name.ext"; printf 'basicConstraints=CA:FALSE\n' > "$extf"; if [ -n "$ext" ]; then printf '%s\n' "$ext" >> "$extf"; fi
+            openssl req -new -key ${name}-key.pem -sha256 -subj "$DN/CN=$cn" -out "$tmp/$name.csr"
+            openssl x509 -req -in "$tmp/$name.csr" -CA ca-cert.pem -CAkey "$tmp/ca-key.pem" \
+                -CAcreateserial -sha256 -days $DAYS -extfile "$extf" -out ${name}-cert.pem; }
+        jks() { local name=$1 alias=$2 jks=$3 keypass=$4
+            cat ${name}-cert.pem ca-cert.pem > "$tmp/$name-chain.pem"
+            openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+                -in "$tmp/$name-chain.pem" -inkey ${name}-key.pem -name $alias -passout pass:$SP -out "$tmp/$name.p12"
+            rm -f "$jks"
+            keytool -importkeystore -noprompt -srckeystore "$tmp/$name.p12" -srcstoretype PKCS12 -srcstorepass $SP -srcalias $alias \
+                -destkeystore "$jks" -deststoretype JKS -deststorepass $SP -destkeypass $keypass -destalias $alias; }
+        leaf localhost-rsa rsa localhost "$SAN"
+        leaf localhost-ec  ec  localhost "$SAN"
+        leaf user1         rsa user1     ""
+        jks localhost-rsa tomcat localhost-rsa.jks       $SP
+        jks localhost-ec  tomcat localhost-ec.jks        $SP
+        jks user1         user1  user1.jks               $SP
+        jks localhost-rsa tomcat localhost-rsa-copy1.jks $KP
+        # CRL support (TestCrlSupport): client user2 is revoked by populated-crl.pem; empty-crl.pem
+        # revokes nothing. Both CRLs are signed by the test CA.
+        leaf user2         rsa user2     ""
+        jks user2          user2  user2-crl.jks          $SP
+        cat > "$tmp/ca.cnf" <<EOF
+        [ ca ]
+        default_ca = test_ca
+        [ test_ca ]
+        database = $tmp/index.txt
+        crlnumber = $tmp/crlnumber
+        default_md = sha256
+        default_crl_days = $DAYS
+        EOF
+        : > "$tmp/index.txt"; echo 1000 > "$tmp/crlnumber"
+        openssl ca -config "$tmp/ca.cnf" -cert ca-cert.pem -keyfile "$tmp/ca-key.pem" -gencrl -out empty-crl.pem
+        openssl ca -config "$tmp/ca.cnf" -cert ca-cert.pem -keyfile "$tmp/ca-key.pem" -revoke user2-cert.pem
+        openssl ca -config "$tmp/ca.cnf" -cert ca-cert.pem -keyfile "$tmp/ca-key.pem" -gencrl -out populated-crl.pem
+        rm -rf ca-cert.srl user1-cert.pem user1-key.pem user2-cert.pem user2-key.pem "$tmp"
+        for f in ca-cert.pem localhost-rsa-cert.pem localhost-ec-cert.pem; do echo "$f: $(openssl x509 -in $f -noout -enddate)"; done
+    - name: Run tests
+      run: |
+        set -euo pipefail
+        PATTERN='${{ matrix.pattern }}'
+        FILTER='${{ inputs.test-filter }}'
+        if [ -n "$FILTER" ]; then
+          if [ "${{ matrix.leg }}" != "catalina" ]; then
+            echo "test-filter set: the selected tests run in the catalina leg only"
+            exit 0
+          fi
+          PATTERN=$(for t in $FILTER; do printf '**/%s.java,' "$t"; done)
+          PATTERN=${PATTERN%,}
+        fi
+        echo "Running test.name=$PATTERN"
+        java -version
+        ant -noinput test-nio -Dtest.name="$PATTERN" -Dtest.threads=4 -Dtest.relaxTiming=true -Dtest.excludePerformance=true -Dtest.apr.loc="$HOME/tcnative/lib" -Dtest.openssl.path="$HOME/openssl/bin/openssl" test-status
+      env:
+        ANT_OPTS: -Xmx2g
+    - name: Test summary
+      if: ${{ !cancelled() }}
+      run: |
+        set -uo pipefail
+        cd output/build/logs 2>/dev/null || { echo "No test logs directory"; exit 0; }
+        ls TEST-*.txt > /dev/null 2>&1 || { echo "No test report files"; exit 0; }
+        # Totals plus every skipped test with its reason. A bare @Ignore carries no
+        # message in the report, so its reason is read from the `@Ignore // reason`
+        # comment upstream wrote next to it in the test source.
+        python3 - "$GITHUB_WORKSPACE/test" <<'EOF'
+        import glob, re, sys
+        src_root = sys.argv[1]
+        def ignore_reason(suite, method):
+            cls = re.sub(r"\.(NIO|NIO2|APR)$", "", suite).split("$")[0]
+            try:
+                lines = open(f"{src_root}/{cls.replace('.', '/')}.java", encoding="utf-8", errors="replace").read().splitlines()
+            except OSError:
+                return "(no message)"
+            idx = None
+            if method and method != cls:
+                for i, l in enumerate(lines):
+                    if re.search(r"\bvoid\s+" + re.escape(method.split("[")[0]) + r"\s*\(", l):
+                        idx = i
+                        break
+            rng = range(idx - 1, max(idx - 6, -1), -1) if idx is not None else range(len(lines))
+            for k in rng:
+                m = re.search(r"@Ignore\b(.*)", lines[k])
+                if m:
+                    c = re.search(r"//\s*(.*)", m.group(1))
+                    return "@Ignore: " + (c.group(1).strip() if c else m.group(1).strip() or "(no comment)")
+            return "(no message)"
+        def assume_reason(suite, method):
+            # A Hamcrest assumption (e.g. Assume.assumeFalse(...)) reports only
+            # "got: <x>, expected: is <y>"; show the Assume call and the comment
+            # upstream wrote above it in the test method.
+            cls = re.sub(r"\.(NIO|NIO2|APR)$", "", suite).split("$")[0]
+            try:
+                lines = open(f"{src_root}/{cls.replace('.', '/')}.java", encoding="utf-8", errors="replace").read().splitlines()
+            except OSError:
+                return ""
+            start = next((i for i, l in enumerate(lines) if method and re.search(r"\bvoid\s+" + re.escape(method.split("[")[0]) + r"\s*\(", l)), None)
+            if start is None:
+                return ""
+            for k in range(start, min(start + 40, len(lines))):
+                if "Assume." in lines[k]:
+                    call = lines[k].strip()
+                    comment = ""
+                    j = k - 1
+                    while j > start and lines[j].strip().startswith("//"):
+                        comment = lines[j].strip()[2:].strip() + (" " + comment if comment else "")
+                        j -= 1
+                    return f"assumption {call}" + (f" ({comment})" if comment else "")
+            return ""
+        t = f = e = s = 0
+        skips, problems, groups = [], [], {}
+        for fn in sorted(glob.glob("TEST-*.txt")):
+            suite = fn[5:-4]
+            last = ""
+            for line in open(fn, encoding="utf-8", errors="replace"):
+                m = re.match(r"Tests run: (\d+), Failures: (\d+), Errors: (\d+), Skipped: (\d+)", line)
+                if m:
+                    t += int(m[1]); f += int(m[2]); e += int(m[3]); s += int(m[4])
+                m = re.match(r"Testcase: (\S+)", line)
+                if m:
+                    last = m[1]
+                if line.startswith("\tSKIPPED"):
+                    r = re.sub(r"^\tSKIPPED:? ?", "", line.rstrip("\n")).strip()
+                    if not r:
+                        r = ignore_reason(suite, last)
+                    elif r.startswith("got:"):
+                        a = assume_reason(suite, last)
+                        if a:
+                            r = f"{a} -- {r}"
+                    skips.append(f"SKIPPED {suite} :: {last} -- reason: {r}")
+                    groups[r] = groups.get(r, 0) + 1
+                elif line.startswith("\tFAILED"):
+                    problems.append(f"FAILED {suite} :: {last}")
+                elif line.startswith("\tCaused an ERROR"):
+                    problems.append(f"ERROR {suite} :: {last}")
+        print("\n".join(problems + skips))
+        for r, n in sorted(groups.items()):
+            print(f"SKIP-GROUP {n} x {r}")
+        print(f"TOTALS: suites={len(glob.glob('TEST-*.txt'))} tests={t} passed={t - f - e - s} failures={f} errors={e} skipped={s}")
+        EOF
