@@ -18,6 +18,8 @@ package org.apache.coyote.http2;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -216,5 +218,49 @@ public class TestHttp2UpgradeHandler extends Http2TestBase {
             headersPayload.clear();
             dataFramePayload.clear();
         }
+    }
+
+
+    /*
+     * CVE-2024-34750. A stream that is reset because its headers exceed the configured limits never reaches the end of
+     * headers processing. If it is removed from the active stream count without having been added, the count goes
+     * negative, the connection switches to an infinite timeout and the keep-alive timeout never closes it.
+     */
+    @Test
+    public void testActiveConnectionCountAfterExcessiveHeaders() throws Exception {
+
+        enableHttp2(200, false, 10000, 10000, 3000, 5000, 5000);
+
+        configureAndStartWebApplication();
+
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] frameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(8192);
+
+        List<Header> headers = new ArrayList<>();
+        headers.add(new Header(":method", "GET"));
+        headers.add(new Header(":scheme", "http"));
+        headers.add(new Header(":path", "/simple"));
+        headers.add(new Header(":authority", "localhost:" + getPort()));
+        // More than the default limit of 100 headers
+        for (int i = 0; i < Constants.DEFAULT_MAX_HEADER_COUNT + 20; i++) {
+            headers.add(new Header("x-test-" + i, "value"));
+        }
+        buildGetRequest(frameHeader, headersPayload, null, headers, 3);
+        writeFrame(frameHeader, headersPayload);
+
+        // Too many headers triggers a stream reset
+        parser.readFrame();
+        Assert.assertEquals("3-RST-[11]\n", output.getTrace());
+        output.clearTrace();
+
+        // No streams are active so the keep-alive timeout must close the connection
+        parser.readFrame();
+        String trace = output.getTrace();
+        Assert.assertTrue(trace, trace.startsWith("0-Goaway-[") && trace.endsWith("]-[0]-[null]"));
     }
 }
